@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>بصير - مساعد المشي</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#000;color:#fff;font:20px/1.5 system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column}
+#start{flex:1;margin:16px;border:0;border-radius:24px;background:#ffd400;color:#000;font-size:40px;font-weight:800;cursor:pointer}
+#start.on{background:#c00;color:#fff}
+#status{padding:16px;text-align:center;font-size:24px;min-height:80px}
+video{width:100%;max-height:35vh;object-fit:cover;display:none}
+#note{padding:12px 16px;font-size:15px;color:#bbb;text-align:center}
+</style>
+</head>
+<body>
+<button id="start" aria-label="ابدأ المشي">ابدأ</button>
+<div id="status" role="status" aria-live="assertive">اضغط في أي مكان على الزرار الأصفر عشان تبدأ</div>
+<video id="cam" playsinline muted></video>
+<p id="note">ده مساعد، مش بديل للعصاية البيضا. وقت عبور الشارع اعتمد على نفسك أو على حد معاك.</p>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+{
+  const btn = document.getElementById('start');
+  const statusEl = document.getElementById('status');
+  const video = document.getElementById('cam');
+
+  // الحاجات اللي البرنامج بيحذّر منها، وأسماءها بالعربي
+  const NAMES = {
+    person: 'شخص', car: 'عربية', bus: 'أتوبيس', truck: 'نقل',
+    motorcycle: 'موتوسيكل', bicycle: 'عجلة', dog: 'كلب', cat: 'قطة',
+    chair: 'كرسي', bench: 'دكة', 'fire hydrant': 'حنفية حريق',
+    'stop sign': 'علامة وقوف', 'potted plant': 'زرع'
+  };
+  const VEHICLES = ['car', 'bus', 'truck', 'motorcycle'];
+
+  let model = null, running = false, lastSpoken = {}, arVoice = null;
+
+  function pickVoice() {
+    const vs = speechSynthesis.getVoices();
+    arVoice = vs.find(v => v.lang === 'ar-EG') || vs.find(v => v.lang && v.lang.startsWith('ar')) || null;
+  }
+  speechSynthesis.onvoiceschanged = pickVoice;
+  pickVoice();
+
+  function say(text, urgent) {
+    statusEl.textContent = text;
+    if (urgent) speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'ar-EG';
+    if (arVoice) u.voice = arVoice;
+    u.rate = 1.1;
+    speechSynthesis.speak(u);
+  }
+
+  function buzz(pattern) {
+    if (navigator.vibrate) navigator.vibrate(pattern); // بيشتغل على أندرويد بس
+  }
+
+  function side(box, w) {
+    const cx = box[0] + box[2] / 2;
+    if (cx < w / 3) return 'على شمالك';
+    if (cx > 2 * w / 3) return 'على يمينك';
+    return 'قدامك';
+  }
+
+  // قد إيه الحاجة قريبة، على حسب طولها في الصورة
+  function closeness(box, h, cls) {
+    const r = box[3] / h;
+    const near = VEHICLES.includes(cls) ? 0.35 : 0.6;
+    const mid = VEHICLES.includes(cls) ? 0.15 : 0.3;
+    if (r >= near) return 2;
+    if (r >= mid) return 1;
+    return 0;
+  }
+
+  async function loop() {
+    if (!running) return;
+    const w = video.videoWidth, h = video.videoHeight;
+    if (w && h) {
+      const preds = await model.detect(video);
+      let best = null;
+      for (const p of preds) {
+        if (!NAMES[p.class] || p.score < 0.55) continue;
+        const c = closeness(p.bbox, h, p.class);
+        if (c === 0) continue;
+        const pos = side(p.bbox, w);
+        const danger = c + (pos === 'قدامك' ? 1 : 0) + (VEHICLES.includes(p.class) ? 1 : 0);
+        if (!best || danger > best.danger) best = { p, c, pos, danger };
+      }
+      if (best) {
+        const key = best.p.class + best.pos + best.c;
+        const now = Date.now();
+        const wait = best.c === 2 ? 2500 : 5000;
+        if (!lastSpoken[key] || now - lastSpoken[key] > wait) {
+          lastSpoken[key] = now;
+          const name = NAMES[best.p.class];
+          const isCar = VEHICLES.includes(best.p.class);
+          if (best.c === 2 && best.pos === 'قدامك') {
+            say((isCar ? 'خلي بالك! ' : 'اقف! ') + name + ' قريب جداً قدامك', true);
+            buzz([300, 100, 300]);
+          } else if (best.c === 2) {
+            say(name + ' قريب ' + best.pos, true);
+            buzz(200);
+          } else {
+            say('فيه ' + name + ' ' + best.pos, false);
+          }
+        }
+      }
+    }
+    setTimeout(loop, 250);
+  }
+
+  async function start() {
+    btn.disabled = true;
+    say('ثانية واحدة، بجهّز الكاميرا', true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } }, audio: false
+      });
+      video.srcObject = stream;
+      video.style.display = 'block';
+      await video.play();
+      if (!model) {
+        say('بحمّل نظام الرؤية، أول مرة بتاخد شوية', true);
+        model = await cocoSsd.load();
+      }
+      running = true;
+      btn.textContent = 'إيقاف';
+      btn.classList.add('on');
+      btn.setAttribute('aria-label', 'إيقاف');
+      say('جاهز. امشي براحتك وأنا هقولك لو فيه حاجة قدامك', true);
+      loop();
+    } catch (e) {
+      say('مش قادر أفتح الكاميرا. اسمح للمتصفح يستخدم الكاميرا وجرّب تاني', true);
+    }
+    btn.disabled = false;
+  }
+
+  function stop() {
+    running = false;
+    const s = video.srcObject;
+    if (s) s.getTracks().forEach(t => t.stop());
+    video.srcObject = null;
+    video.style.display = 'none';
+    btn.textContent = 'ابدأ';
+    btn.classList.remove('on');
+    btn.setAttribute('aria-label', 'ابدأ المشي');
+    say('وقفت', true);
+  }
+
+  btn.addEventListener('click', () => running ? stop() : start());
+}
+</script>
+</body>
+</html>
