@@ -8,16 +8,20 @@
 :root{color-scheme:dark}
 *{box-sizing:border-box}
 body{margin:0;background:#000;color:#fff;font:20px/1.5 system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column}
-#start{flex:1;margin:16px;border:0;border-radius:24px;background:#ffd400;color:#000;font-size:40px;font-weight:800;cursor:pointer}
+.big{flex:1;margin:10px 14px;border:0;border-radius:24px;font-size:36px;font-weight:800;cursor:pointer;min-height:120px}
+#start{background:#ffd400;color:#000;flex:1.4}
 #start.on{background:#c00;color:#fff}
-#status{padding:16px;text-align:center;font-size:24px;min-height:80px}
-video{width:100%;max-height:35vh;object-fit:cover;display:none}
-#note{padding:12px 16px;font-size:15px;color:#bbb;text-align:center}
+#look{background:#fff;color:#000}
+.big:disabled{opacity:.6}
+#status{padding:12px 16px;text-align:center;font-size:22px;min-height:70px}
+video{width:100%;max-height:28vh;object-fit:cover;display:none}
+#note{padding:8px 16px 14px;font-size:15px;color:#bbb;text-align:center;margin:0}
 </style>
 </head>
 <body>
-<button id="start" aria-label="ابدأ المشي">ابدأ</button>
-<div id="status" role="status" aria-live="assertive">اضغط في أي مكان على الزرار الأصفر عشان تبدأ</div>
+<button id="start" class="big" aria-label="ابدأ المشي">ابدأ المشي</button>
+<button id="look" class="big" aria-label="إيه اللي قدامي">إيه اللي قدامي؟</button>
+<div id="status" role="status" aria-live="assertive">الزرار الأصفر للمشي، والأبيض يقولك إيه اللي قدامك</div>
 <video id="cam" playsinline muted></video>
 <p id="note">ده مساعد، مش بديل للعصاية البيضا. وقت عبور الشارع اعتمد على نفسك أو على حد معاك.</p>
 
@@ -25,135 +29,245 @@ video{width:100%;max-height:35vh;object-fit:cover;display:none}
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 <script>
 {
-  const btn = document.getElementById('start');
+  const startBtn = document.getElementById('start');
+  const lookBtn = document.getElementById('look');
   const statusEl = document.getElementById('status');
   const video = document.getElementById('cam');
 
-  // الحاجات اللي البرنامج بيحذّر منها، وأسماءها بالعربي
-  const NAMES = {
-    person: 'شخص', car: 'عربية', bus: 'أتوبيس', truck: 'نقل',
-    motorcycle: 'موتوسيكل', bicycle: 'عجلة', dog: 'كلب', cat: 'قطة',
-    chair: 'كرسي', bench: 'دكة', 'fire hydrant': 'حنفية حريق',
-    'stop sign': 'علامة وقوف', 'potted plant': 'زرع'
-  };
-  const VEHICLES = ['car', 'bus', 'truck', 'motorcycle'];
+  let P = null;          // الجمل من phrases.json
+  let ctx = null;        // نظام الصوت
+  const clips = {};      // ملفات الصوت بعد ما تتحمّل
+  let playingUntil = 0;
+  let sources = [];
+  let model = null, camOn = false, walking = false, lastSpoken = {};
 
-  let model = null, running = false, lastSpoken = {}, arVoice = null;
+  const fileKey = (prefix, key) => prefix + '_' + key.toLowerCase().replace(/[^a-z0-9]+/g, '_');
 
-  function pickVoice() {
-    const vs = speechSynthesis.getVoices();
-    arVoice = vs.find(v => v.lang === 'ar-EG') || vs.find(v => v.lang && v.lang.startsWith('ar')) || null;
-  }
-  speechSynthesis.onvoiceschanged = pickVoice;
-  pickVoice();
-
-  function say(text, urgent) {
-    statusEl.textContent = text;
-    if (urgent) speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'ar-EG';
-    if (arVoice) u.voice = arVoice;
-    u.rate = 1.1;
-    speechSynthesis.speak(u);
-  }
-
-  function buzz(pattern) {
-    if (navigator.vibrate) navigator.vibrate(pattern); // بيشتغل على أندرويد بس
-  }
-
-  function side(box, w) {
-    const cx = box[0] + box[2] / 2;
-    if (cx < w / 3) return 'على شمالك';
-    if (cx > 2 * w / 3) return 'على يمينك';
-    return 'قدامك';
-  }
-
-  // قد إيه الحاجة قريبة، على حسب طولها في الصورة
-  function closeness(box, h, cls) {
-    const r = box[3] / h;
-    const near = VEHICLES.includes(cls) ? 0.35 : 0.6;
-    const mid = VEHICLES.includes(cls) ? 0.15 : 0.3;
-    if (r >= near) return 2;
-    if (r >= mid) return 1;
-    return 0;
-  }
-
-  async function loop() {
-    if (!running) return;
-    const w = video.videoWidth, h = video.videoHeight;
-    if (w && h) {
-      const preds = await model.detect(video);
-      let best = null;
-      for (const p of preds) {
-        if (!NAMES[p.class] || p.score < 0.55) continue;
-        const c = closeness(p.bbox, h, p.class);
-        if (c === 0) continue;
-        const pos = side(p.bbox, w);
-        const danger = c + (pos === 'قدامك' ? 1 : 0) + (VEHICLES.includes(p.class) ? 1 : 0);
-        if (!best || danger > best.danger) best = { p, c, pos, danger };
-      }
-      if (best) {
-        const key = best.p.class + best.pos + best.c;
-        const now = Date.now();
-        const wait = best.c === 2 ? 2500 : 5000;
-        if (!lastSpoken[key] || now - lastSpoken[key] > wait) {
-          lastSpoken[key] = now;
-          const name = NAMES[best.p.class];
-          const isCar = VEHICLES.includes(best.p.class);
-          if (best.c === 2 && best.pos === 'قدامك') {
-            say((isCar ? 'خلي بالك! ' : 'اقف! ') + name + ' قريب جداً قدامك', true);
-            buzz([300, 100, 300]);
-          } else if (best.c === 2) {
-            say(name + ' قريب ' + best.pos, true);
-            buzz(200);
-          } else {
-            say('فيه ' + name + ' ' + best.pos, false);
-          }
-        }
-      }
-    }
-    setTimeout(loop, 250);
-  }
-
-  async function start() {
-    btn.disabled = true;
-    say('ثانية واحدة، بجهّز الكاميرا', true);
+  // ---------- الصوت ----------
+  async function loadVoice() {
     try {
+      P = await (await fetch('phrases.json')).json();
+    } catch (e) { P = null; return; }
+    const names = [
+      ...Object.keys(P.objects).map(k => fileKey('obj', k)),
+      ...Object.keys(P.parts).map(k => fileKey('part', k)),
+      ...Object.keys(P.sys).map(k => fileKey('sys', k))
+    ];
+    await Promise.all(names.map(async n => {
+      try {
+        let r = await fetch('voice/' + n + '.mp3');
+        if (!r.ok) r = await fetch(n + '.mp3');
+        if (!r.ok) return;
+        clips[n] = await ctx.decodeAudioData(await r.arrayBuffer());
+      } catch (e) {}
+    }));
+  }
+
+  function textOf(n) {
+    if (!P) return '';
+    const [type, ...rest] = n.split('_');
+    const key = rest.join('_');
+    if (type === 'obj') {
+      const k = Object.keys(P.objects).find(x => fileKey('obj', x) === n);
+      return k ? P.objects[k][0] : '';
+    }
+    if (type === 'part') return P.parts[key] || '';
+    if (type === 'sys') return P.sys[key] || '';
+    return '';
+  }
+
+  // بيقول جملة مكوّنة من كذا ملف صوت ورا بعض
+  function say(parts, urgent) {
+    const text = parts.map(textOf).join(' ');
+    statusEl.textContent = text;
+    const now = ctx ? ctx.currentTime : 0;
+    if (!urgent && playingUntil > now + 0.05) return false;
+    if (urgent) {
+      sources.forEach(s => { try { s.stop(); } catch (e) {} });
+      sources = [];
+      speechSynthesis.cancel();
+    }
+    if (ctx && parts.every(n => clips[n])) {
+      let t = Math.max(now, urgent ? now : playingUntil) + 0.02;
+      for (const n of parts) {
+        const s = ctx.createBufferSource();
+        s.buffer = clips[n];
+        s.connect(ctx.destination);
+        s.start(t);
+        sources.push(s);
+        t += clips[n].duration - 0.05;
+      }
+      playingUntil = t;
+    } else {
+      // لو ملفات الصوت مش موجودة، يستخدم صوت الموبايل
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = 'ar-EG';
+      const v = speechSynthesis.getVoices().find(v => v.lang && v.lang.startsWith('ar'));
+      if (v) u.voice = v;
+      speechSynthesis.speak(u);
+      playingUntil = now + text.length * 0.07;
+    }
+    return true;
+  }
+
+  function buzz(p) { if (navigator.vibrate) navigator.vibrate(p); }
+
+  // ---------- الكاميرا والرؤية ----------
+  async function setup() {
+    if (!ctx) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      if (navigator.audioSession) { try { navigator.audioSession.type = 'playback'; } catch (e) {} }
+      statusEl.textContent = 'ثانية واحدة، بجهّز الصوت والكاميرا';
+      await ctx.resume();
+      await loadVoice();
+    } else {
+      await ctx.resume();
+    }
+    if (!camOn) {
+      say(['sys_wait'], true);
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: 'environment' } }, audio: false
       });
       video.srcObject = stream;
       video.style.display = 'block';
       await video.play();
-      if (!model) {
-        say('بحمّل نظام الرؤية، أول مرة بتاخد شوية', true);
-        model = await cocoSsd.load();
-      }
-      running = true;
-      btn.textContent = 'إيقاف';
-      btn.classList.add('on');
-      btn.setAttribute('aria-label', 'إيقاف');
-      say('جاهز. امشي براحتك وأنا هقولك لو فيه حاجة قدامك', true);
-      loop();
-    } catch (e) {
-      say('مش قادر أفتح الكاميرا. اسمح للمتصفح يستخدم الكاميرا وجرّب تاني', true);
+      camOn = true;
     }
-    btn.disabled = false;
+    if (!model) {
+      say(['sys_loading'], true);
+      model = await cocoSsd.load();
+    }
   }
 
-  function stop() {
-    running = false;
+  function stopCam() {
     const s = video.srcObject;
     if (s) s.getTracks().forEach(t => t.stop());
     video.srcObject = null;
     video.style.display = 'none';
-    btn.textContent = 'ابدأ';
-    btn.classList.remove('on');
-    btn.setAttribute('aria-label', 'ابدأ المشي');
-    say('وقفت', true);
+    camOn = false;
   }
 
-  btn.addEventListener('click', () => running ? stop() : start());
+  function side(b, w) {
+    const cx = b[0] + b[2] / 2;
+    if (cx < w / 3) return 'left';
+    if (cx > 2 * w / 3) return 'right';
+    return 'front';
+  }
+
+  // قد إيه الحاجة قريبة: كل ما تبان أكبر في الصورة تبقى أقرب
+  function closeness(b, w, h, kind) {
+    const r = Math.max(b[3] / h, b[2] / w);
+    const veryNear = kind === 'vehicle' ? 0.35 : 0.6;
+    const near = kind === 'vehicle' ? 0.15 : 0.35;
+    if (r >= veryNear) return 2;
+    if (r >= near) return 1;
+    return 0;
+  }
+
+  async function walkLoop() {
+    if (!walking) return;
+    const w = video.videoWidth, h = video.videoHeight;
+    if (w && h && P) {
+      const preds = await model.detect(video, 20, 0.5);
+      let best = null;
+      for (const p of preds) {
+        const o = P.objects[p.class];
+        if (!o || o[2] === 'item') continue;
+        const c = closeness(p.bbox, w, h, o[2]);
+        if (c === 0) continue;
+        const pos = side(p.bbox, w);
+        const danger = c + (pos === 'front' ? 1 : 0) + (o[2] === 'vehicle' ? 1 : 0);
+        if (!best || danger > best.danger) best = { p, o, c, pos, danger };
+      }
+      if (best) {
+        const key = best.p.class + best.pos + best.c;
+        const now = Date.now();
+        const wait = best.c === 2 ? 2500 : 5000;
+        if (!lastSpoken[key] || now - lastSpoken[key] > wait) {
+          const obj = fileKey('obj', best.p.class);
+          const g = best.o[1];
+          let parts, urgent = false;
+          if (best.c === 2 && best.pos === 'front') {
+            parts = [best.o[2] === 'vehicle' ? 'part_careful' : 'part_stop', obj, 'part_very_near_' + g, 'part_front'];
+            urgent = true;
+            buzz([300, 100, 300]);
+          } else if (best.c === 2) {
+            parts = [obj, 'part_near_' + g, 'part_' + best.pos];
+            urgent = true;
+            buzz(200);
+          } else {
+            parts = ['part_there', obj, 'part_' + best.pos];
+          }
+          if (say(parts, urgent)) lastSpoken[key] = now;
+        }
+      }
+    }
+    setTimeout(walkLoop, 250);
+  }
+
+  // ---------- الزراير ----------
+  startBtn.addEventListener('click', async () => {
+    if (walking) {
+      walking = false;
+      stopCam();
+      startBtn.textContent = 'ابدأ المشي';
+      startBtn.classList.remove('on');
+      startBtn.setAttribute('aria-label', 'ابدأ المشي');
+      say(['sys_stopped'], true);
+      return;
+    }
+    startBtn.disabled = true;
+    try {
+      await setup();
+      walking = true;
+      lastSpoken = {};
+      startBtn.textContent = 'إيقاف';
+      startBtn.classList.add('on');
+      startBtn.setAttribute('aria-label', 'إيقاف المشي');
+      say(['sys_ready'], true);
+      walkLoop();
+    } catch (e) {
+      say(['sys_nocam'], true);
+    }
+    startBtn.disabled = false;
+  });
+
+  lookBtn.addEventListener('click', async () => {
+    lookBtn.disabled = true;
+    const wasWalking = walking;
+    try {
+      await setup();
+      say(['sys_looking'], true);
+      await new Promise(r => setTimeout(r, 400));
+      const w = video.videoWidth;
+      const preds = await model.detect(video, 20, 0.45);
+      // الحاجات الأكبر الأول، ومن غير تكرار
+      const seen = new Set(), list = [];
+      preds.sort((a, b) => b.bbox[2] * b.bbox[3] - a.bbox[2] * a.bbox[3]);
+      for (const p of preds) {
+        if (!P.objects[p.class]) continue;
+        const k = p.class + side(p.bbox, w);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        list.push(p);
+        if (list.length === 4) break;
+      }
+      if (!list.length) {
+        say(['sys_nothing'], true);
+      } else {
+        const parts = ['part_there'];
+        list.forEach((p, i) => {
+          if (i > 0) parts.push('part_and');
+          parts.push(fileKey('obj', p.class), 'part_' + side(p.bbox, w));
+        });
+        say(parts, true);
+      }
+    } catch (e) {
+      say(['sys_nocam'], true);
+    }
+    if (!wasWalking && !walking) stopCam();
+    lookBtn.disabled = false;
+  });
 }
 </script>
 </body>
